@@ -1,0 +1,157 @@
+name: svf-ctest-llvm18
+
+# Trigger whenever README.md is updated. README.md carries a single line
+# `SVF_CI_NO:<PR-number>` pointing at the SVF PR to test.
+on:
+  push:
+    paths:
+      - 'README.md'
+  pull_request:
+    paths:
+      - 'README.md'
+  workflow_dispatch:
+
+env:
+  SVF_CTIR: 1
+  SVF_Z3: 1
+  SVF_DIR: $GITHUB_WORKSPACE/SVF
+  TEST_SUITE_COMMIT: 3660a088e1a3fdb7be0053c256a801fd97219560
+
+jobs:
+  resolve-pr:
+    runs-on: ubuntu-latest
+    outputs:
+      pr_number: ${{ steps.parse.outputs.pr_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: parse SVF PR number from README.md
+        id: parse
+        run: |
+          PR=$(grep -E '^SVF_CI_NO:' README.md | head -n1 | sed -E 's/^SVF_CI_NO:[[:space:]]*([0-9]+).*/\1/')
+          if [ -z "$PR" ]; then
+            echo "Could not parse SVF_CI_NO:<num> from README.md" >&2
+            exit 1
+          fi
+          echo "Resolved SVF PR: $PR"
+          echo "pr_number=$PR" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve-pr
+    runs-on: ${{ matrix.os }}
+    env:
+      XCODE_VERSION: '16.0.0'
+      SVF_PR: ${{ needs.resolve-pr.outputs.pr_number }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: [ubuntu-latest]
+            sanitizer: address
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pull the SVF PR head into ./SVF
+      - name: checkout-svf-pr
+        uses: actions/checkout@v4
+        with:
+          repository: SVF-tools/SVF
+          ref: refs/pull/${{ env.SVF_PR }}/head
+          path: SVF
+
+      - name: mac-setup
+        if: runner.os == 'macOS'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ env.XCODE_VERSION }}
+      - name: mac-setup-workaround
+        if: runner.os == 'macOS'
+        run: |
+          ln -sfn /Applications/Xcode_${{ env.XCODE_VERSION }}.app /Applications/Xcode.app
+
+      - name: ubuntu-setup
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install cmake gcc g++ nodejs doxygen graphviz lcov libncurses5-dev libtinfo6 libzstd-dev
+
+      - name: build-svf
+        run: |
+          cd $GITHUB_WORKSPACE/SVF
+          echo "Building SVF PR #${SVF_PR} at $(git rev-parse HEAD)"
+          if [ "${{matrix.sanitizer}}" != "" ]; then export SVF_SANITIZER="${{matrix.sanitizer}}"; fi
+          if [ "$RUNNER_OS" == "Linux" ] && [ "${{matrix.sanitizer}}" == "" ]; then export SVF_COVERAGE=1; fi
+          git clone "https://github.com/SVF-tools/Test-Suite.git"
+          git -C Test-Suite checkout ${{ env.TEST_SUITE_COMMIT }}
+          source ./build.sh
+
+      - name: ctest objtype inference
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R objtype -VV
+
+      - name: ctest wpa
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R wpa_tests -VV
+
+      - name: ctest dvf and mta
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R dvf_tests -VV
+
+      - name: ctest andersen differential analysis
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R diff_tests-ander -VV
+
+      - name: ctest flow-sensitive differential analysis
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R diff_tests-fs -VV
+
+      - name: ctest Andersen file-write-read
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R diff_tests-wr-ander -VV
+
+      - name: ctest mem_leak
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R mem_leak -VV
+
+      - name: ctest double_free
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R double_free -VV
+
+      - name: ctest ae_symabs
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R symabs -VV
+
+      - name: ctest ae_assert
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R ae_assert_test -VV
+
+      - name: ctest ae_overflow
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R ae_overflow_test -VV
+
+      - name: ctest ae_null_deref
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R ae_nullptr_deref_tests -VV
+
+      - name: ctest ae_recursion
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R ae_recursion_tests -VV
+
+      - name: ctest ae_semi_sparse
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R semi_sparse -VV
+
+      - name: ctest cfl_tests
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        run: ctest -R cfl_tests -VV
+
+      - name: ctest performance tests on big cruxbc with file system diff tests
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        if: runner.os == 'Linux' && matrix.sanitizer != 'address'
+        run: ctest -R diff-perf-cruxbc-big -VV
+
+      - name: ctest performance tests on small cruxbc with file system diff tests
+        working-directory: ${{github.workspace}}/SVF/Release-build
+        if: runner.os == 'Linux'
+        run: ctest -R diff-perf-cruxbc-small -VV
